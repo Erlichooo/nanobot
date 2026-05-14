@@ -707,15 +707,15 @@ class BedrockProvider(LLMProvider):
 
         @observe(as_type="generation", name="bedrock-converse")
         def _converse(**kw: Any) -> Any:
+            response = self._client.converse(**kw)
+            usage = response.get("usage", {})
+            content = response.get("output", {}).get("message", {}).get("content", [])
+            output_text = content[0].get("text") if content else None
             langfuse.update_current_generation(
                 input=kw.get("messages"),
                 model=kw.get("modelId"),
                 model_parameters=kw.get("inferenceConfig"),
-            )
-            response = self._client.converse(**kw)
-            usage = response.get("usage", {})
-            langfuse.update_current_generation(
-                output=response.get("output", {}).get("message", {}).get("content"),
+                output=output_text,
                 usage_details={
                     "input": usage.get("inputTokens", 0),
                     "output": usage.get("outputTokens", 0),
