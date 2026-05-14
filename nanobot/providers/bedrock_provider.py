@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import importlib.util
 import json
 import os
 import re
@@ -13,6 +14,10 @@ from typing import Any
 import json_repair
 
 from nanobot.providers.base import LLMProvider, LLMResponse, ToolCallRequest
+
+_LANGFUSE_ENABLED = bool(
+    os.environ.get("LANGFUSE_SECRET_KEY") and importlib.util.find_spec("langfuse")
+)
 
 _IMAGE_DATA_URL = re.compile(r"^data:image/([a-zA-Z0-9.+-]+);base64,(.*)$", re.DOTALL)
 _TEXT_BLOCK_TYPES = {"text", "input_text", "output_text"}
@@ -688,10 +693,38 @@ class BedrockProvider(LLMProvider):
             kwargs = self._build_kwargs(
                 messages, tools, model, max_tokens, temperature, reasoning_effort, tool_choice
             )
-            response = await asyncio.to_thread(self._client.converse, **kwargs)
+            if _LANGFUSE_ENABLED:
+                response = await asyncio.to_thread(self._traced_converse, **kwargs)
+            else:
+                response = await asyncio.to_thread(self._client.converse, **kwargs)
             return self._parse_response(response)
         except Exception as e:
             return self._handle_error(e)
+
+    def _traced_converse(self, **kwargs: Any) -> Any:
+        from langfuse import get_client, observe
+        langfuse = get_client()
+
+        @observe(as_type="generation", name="bedrock-converse")
+        def _converse(**kw: Any) -> Any:
+            langfuse.update_current_generation(
+                input=kw.get("messages"),
+                model=kw.get("modelId"),
+                model_parameters=kw.get("inferenceConfig"),
+            )
+            response = self._client.converse(**kw)
+            usage = response.get("usage", {})
+            langfuse.update_current_generation(
+                output=response.get("output", {}).get("message", {}).get("content"),
+                usage_details={
+                    "input": usage.get("inputTokens", 0),
+                    "output": usage.get("outputTokens", 0),
+                    "total": usage.get("totalTokens", 0),
+                },
+            )
+            return response
+
+        return _converse(**kwargs)
 
     async def chat_stream(
         self,
@@ -718,6 +751,16 @@ class BedrockProvider(LLMProvider):
             kwargs = self._build_kwargs(
                 messages, tools, model, max_tokens, temperature, reasoning_effort, tool_choice
             )
+            if _LANGFUSE_ENABLED:
+                from langfuse import get_client
+                lf_generation = get_client().start_generation(
+                    name="bedrock-converse-stream",
+                    model=kwargs.get("modelId"),
+                    input=kwargs.get("messages"),
+                    model_parameters=kwargs.get("inferenceConfig"),
+                )
+            else:
+                lf_generation = None
             response = await asyncio.to_thread(self._client.converse_stream, **kwargs)
             stream = iter(response.get("stream") or [])
             while True:
@@ -737,13 +780,24 @@ class BedrockProvider(LLMProvider):
                 )
                 if delta and on_content_delta:
                     await on_content_delta(delta)
-            return self._stream_result(
+            result = self._stream_result(
                 content_parts=content_parts,
                 reasoning_parts=reasoning_parts,
                 thinking_blocks=thinking_blocks,
                 tool_buffers=tool_buffers,
                 state=state,
             )
+            if lf_generation is not None:
+                usage = state.get("usage", {})
+                lf_generation.end(
+                    output=result.content,
+                    usage_details={
+                        "input": usage.get("inputTokens", 0),
+                        "output": usage.get("outputTokens", 0),
+                        "total": usage.get("totalTokens", 0),
+                    },
+                )
+            return result
         except asyncio.TimeoutError:
             return LLMResponse(
                 content=(
